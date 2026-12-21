@@ -18,6 +18,11 @@ const PROTO_ROOT: &str = "substrait/proto";
 const TEXT_ROOT: &str = "substrait/text";
 const GEN_ROOT: &str = "gen";
 
+/// Substrait version of the pinned submodule commit. Used when `git describe`
+/// finds no tag, which happens when this crate is built from a cargo git
+/// dependency (the submodule checkout has no tags). Update with the submodule.
+const SUBMODULE_FALLBACK_VERSION: &str = "0.85.0";
+
 /// Add Substrait version information to the build
 fn substrait_version() -> Result<semver::Version, Box<dyn Error>> {
     let gen_dir = Path::new(GEN_ROOT);
@@ -41,25 +46,52 @@ fn substrait_version() -> Result<semver::Version, Box<dyn Error>> {
         );
 
         // Get the version of the submodule by directly calling `git describe`.
-        let git_describe = String::from_utf8(
-            Command::new("git")
-                .current_dir(SUBMODULE_ROOT)
-                .arg("describe")
-                .arg("--tags")
-                .arg("--long")
-                .arg("--dirty=-dirty")
-                .arg("--abbrev=40")
-                .output()?
-                .stdout,
-        )?;
+        let describe_output = Command::new("git")
+            .current_dir(SUBMODULE_ROOT)
+            .arg("describe")
+            .arg("--tags")
+            .arg("--long")
+            .arg("--dirty=-dirty")
+            .arg("--abbrev=40")
+            .output()?;
+        let described = String::from_utf8(describe_output.stdout)?;
+        let described = described.trim();
 
-        // Extract the parts.
-        let mut split = git_describe.split('-');
-        let git_version = split.next().unwrap_or_default();
-        let git_depth = split.next().unwrap_or_default();
-        let git_hash = split.next().unwrap_or_default().trim_end();
-        let git_dirty = git_describe.ends_with("dirty");
-        let version = semver::Version::parse(git_version.trim_start_matches('v'))?;
+        // Extract the parts. Without a usable tag (for example a cargo git
+        // dependency checkout, which has no tags) use the pinned version and
+        // the submodule commit instead.
+        let parsed = if describe_output.status.success() {
+            let mut split = described.split('-');
+            let version = split
+                .next()
+                .and_then(|v| semver::Version::parse(v.trim_start_matches('v')).ok());
+            version.map(|version| {
+                (
+                    version,
+                    described.to_string(),
+                    split.next().unwrap_or_default().to_string(),
+                    split.next().unwrap_or_default().to_string(),
+                    described.ends_with("dirty"),
+                )
+            })
+        } else {
+            None
+        };
+        let (version, git_describe, git_depth, git_hash, git_dirty) = match parsed {
+            Some(parts) => parts,
+            None => {
+                let version = semver::Version::parse(SUBMODULE_FALLBACK_VERSION)?;
+                let rev_parse = Command::new("git")
+                    .current_dir(SUBMODULE_ROOT)
+                    .arg("rev-parse")
+                    .arg("HEAD")
+                    .output()?;
+                let sha = String::from_utf8(rev_parse.stdout)?.trim().to_string();
+                let git_hash = format!("g{sha}");
+                let describe = format!("v{version}-0-{git_hash}");
+                (version, describe, "0".to_string(), git_hash, false)
+            }
+        };
 
         let &semver::Version {
             major,
